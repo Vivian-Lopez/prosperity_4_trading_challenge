@@ -1,0 +1,23 @@
+
+Brief
+Start building your Python program with the first two available tradable goods: Ash-coated Osmium and Intarian Pepper Root. Use the historical data from the Data Capsule to develop a profitable strategy, translate it to a Python program and upload it to the network.
+
+ALGORITHM STATUS
+Status
+N/A
+
+Recent upload
+N/A
+
+
+Open Challenge
+Data Capsule
+This Data Capsule contains historical performance data for all available tradable goods.
+
+Download the data file to analyze the performance history of Ash-Coated Osmium and Intarian Pepper Root.
+
+TG01
+Ash-coated Osmium
+Ash-coated Osmium
+TG02
+Intarian Pepper Root
