@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Tuple
 
 from datamodel import Order, OrderDepth, TradingState
 
+
 ASH = "ASH_COATED_OSMIUM"
 PEPPER = "INTARIAN_PEPPER_ROOT"
 
@@ -61,234 +62,285 @@ class Trader:
         self.update_models(state, model_state)
 
         orders_by_product: Dict[str, List[Order]] = {}
-
         for product, order_depth in state.order_depths.items():
             current_position = state.position.get(product, 0)
-
-            fair_value = self.estimate_fair_value(
-                product,
-                order_depth,
-                state.timestamp,
-                model_state,
-            )
-
+            fair_value = self.estimate_fair_value(product, order_depth, state.timestamp, model_state)
             if fair_value is None:
                 orders_by_product[product] = []
                 continue
 
             orders_by_product[product] = self.build_orders(
-                product,
-                order_depth,
-                fair_value,
-                current_position,
+                product=product,
+                order_depth=order_depth,
+                fair_value=fair_value,
+                current_position=current_position,
             )
 
         trader_data = json.dumps(model_state, separators=(",", ":"))
         conversions = 0
         return orders_by_product, conversions, trader_data
 
-    # =======================
-    # MODEL UPDATES
-    # =======================
-
     def update_models(self, state: TradingState, model_state: Dict[str, float]) -> None:
         for product, order_depth in state.order_depths.items():
-            mid = self.get_mid_price(order_depth)
-            if mid is None:
+            mid_price = self.get_mid_price(order_depth)
+            if mid_price is None:
                 continue
 
-            prev_mid = self.get_previous_mid(product, model_state)
-            smoothed_mid = self.debounce_mid(mid, prev_mid, self.get_reversion_coef(product))
+            previous_mid = self.get_previous_mid(product, model_state)
+            debounced_mid = self.debounce_mid(mid_price, previous_mid, self.get_reversion_coef(product))
 
             if product == ASH:
-                self.update_ash_model(smoothed_mid, model_state)
+                self.update_ash_model(debounced_mid, model_state)
             elif product == PEPPER:
-                self.update_pepper_model(smoothed_mid, state.timestamp, model_state)
+                self.update_pepper_model(debounced_mid, state.timestamp, model_state)
 
-            model_state[self.state_key(product, "prev_mid")] = mid
+            model_state[self.state_key(product, "prev_mid")] = mid_price
 
-    def update_ash_model(self, smoothed_mid: float, model_state: Dict[str, float]) -> None:
+    def update_ash_model(self, debounced_mid: float, model_state: Dict[str, float]) -> None:
         key = self.state_key(ASH, "center")
-        prev = model_state.get(key, smoothed_mid)
-        model_state[key] = (1 - self.ASH_CENTER_ALPHA) * prev + self.ASH_CENTER_ALPHA * smoothed_mid
+        previous_center = float(model_state.get(key, debounced_mid))
+        updated_center = (1.0 - self.ASH_CENTER_ALPHA) * previous_center + self.ASH_CENTER_ALPHA * debounced_mid
+        model_state[key] = updated_center
 
-    def update_pepper_model(self, smoothed_mid: float, timestamp: int, model_state: Dict[str, float]) -> None:
+    def update_pepper_model(self, debounced_mid: float, timestamp: int, model_state: Dict[str, float]) -> None:
         anchor_price_key = self.state_key(PEPPER, "anchor_price")
-        anchor_time_key = self.state_key(PEPPER, "anchor_timestamp")
-        resid_key = self.state_key(PEPPER, "residual_ema")
+        anchor_timestamp_key = self.state_key(PEPPER, "anchor_timestamp")
+        residual_key = self.state_key(PEPPER, "residual_ema")
 
         if anchor_price_key not in model_state:
-            model_state[anchor_price_key] = smoothed_mid
-            model_state[anchor_time_key] = timestamp
-            model_state[resid_key] = 0.0
+            model_state[anchor_price_key] = debounced_mid
+            model_state[anchor_timestamp_key] = timestamp
+            model_state[residual_key] = 0.0
 
-        trend = self.estimate_pepper_trend(timestamp, model_state)
-        resid = smoothed_mid - trend
-        prev_resid = model_state.get(resid_key, 0.0)
+        trend_value = self.estimate_pepper_trend(timestamp, model_state)
+        residual = debounced_mid - trend_value
+        previous_residual = float(model_state.get(residual_key, 0.0))
+        updated_residual = (1.0 - self.PEPPER_RESIDUAL_ALPHA) * previous_residual + self.PEPPER_RESIDUAL_ALPHA * residual
+        model_state[residual_key] = updated_residual
 
-        model_state[resid_key] = (
-            (1 - self.PEPPER_RESIDUAL_ALPHA) * prev_resid
-            + self.PEPPER_RESIDUAL_ALPHA * resid
-        )
-
-    # =======================
-    # FAIR VALUE
-    # =======================
-
-    def estimate_fair_value(self, product, order_depth, timestamp, model_state):
-        mid = self.get_mid_price(order_depth)
-        prev_mid = self.get_previous_mid(product, model_state)
+    def estimate_fair_value(
+        self,
+        product: str,
+        order_depth: OrderDepth,
+        timestamp: int,
+        model_state: Dict[str, float],
+    ) -> Optional[float]:
+        mid_price = self.get_mid_price(order_depth)
+        previous_mid = self.get_previous_mid(product, model_state)
 
         if product == ASH:
-            center = model_state.get(self.state_key(ASH, "center"), 10000.0)
-            if mid is None:
+            center = float(model_state.get(self.state_key(ASH, "center"), 10000.0))
+            if mid_price is None:
                 return center
-
-            smoothed_mid = self.debounce_mid(mid, prev_mid, self.ASH_REVERSION_COEF)
-            return (1 - self.ASH_FAIR_WEIGHT) * center + self.ASH_FAIR_WEIGHT * smoothed_mid
+            debounced_mid = self.debounce_mid(mid_price, previous_mid, self.ASH_REVERSION_COEF)
+            return (1.0 - self.ASH_FAIR_WEIGHT) * center + self.ASH_FAIR_WEIGHT * debounced_mid
 
         if product == PEPPER:
             if self.state_key(PEPPER, "anchor_price") not in model_state:
-                return mid
+                return mid_price
+            trend_value = self.estimate_pepper_trend(timestamp, model_state)
+            residual_ema = float(model_state.get(self.state_key(PEPPER, "residual_ema"), 0.0))
+            if mid_price is None:
+                return trend_value + residual_ema
+            debounced_mid = self.debounce_mid(mid_price, previous_mid, self.PEPPER_REVERSION_COEF)
+            spot_residual = debounced_mid - trend_value
+            return trend_value + 0.7 * residual_ema + 0.3 * spot_residual
 
-            trend = self.estimate_pepper_trend(timestamp, model_state)
-            resid_ema = model_state.get(self.state_key(PEPPER, "residual_ema"), 0.0)
+        return mid_price
 
-            if mid is None:
-                return trend + resid_ema
+    def build_orders(
+        self,
+        product: str,
+        order_depth: OrderDepth,
+        fair_value: float,
+        current_position: int,
+    ) -> List[Order]:
+        config = self.CONFIGS.get(product)
+        if config is None:
+            return []
 
-            smoothed_mid = self.debounce_mid(mid, prev_mid, self.PEPPER_REVERSION_COEF)
-            spot_resid = smoothed_mid - trend
+        orders: List[Order] = []
+        remaining_buy = max(0, config.position_limit - current_position)
+        remaining_sell = max(0, config.position_limit + current_position)
 
-            return trend + 0.7 * resid_ema + 0.3 * spot_resid
-
-        return mid
-
-    # =======================
-    # ORDER LOGIC
-    # =======================
-
-    def build_orders(self, product, order_depth, fair_value, position):
-        config = self.CONFIGS[product]
-        orders = []
-
-        buy_capacity = max(0, config.position_limit - position)
-        sell_capacity = max(0, config.position_limit + position)
-
-        buy_capacity = self.take_favorable_asks(
-            product, order_depth, fair_value, config.take_buy_edge, buy_capacity, orders
+        remaining_buy = self.take_favorable_asks(
+            product=product,
+            order_depth=order_depth,
+            fair_value=fair_value,
+            edge=config.take_buy_edge,
+            remaining_buy=remaining_buy,
+            orders=orders,
         )
-
-        sell_capacity = self.take_favorable_bids(
-            product, order_depth, fair_value, config.take_sell_edge, sell_capacity, orders
+        remaining_sell = self.take_favorable_bids(
+            product=product,
+            order_depth=order_depth,
+            fair_value=fair_value,
+            edge=config.take_sell_edge,
+            remaining_sell=remaining_sell,
+            orders=orders,
         )
 
         self.place_passive_quotes(
-            product,
-            order_depth,
-            fair_value,
-            position,
-            buy_capacity,
-            sell_capacity,
-            config,
-            orders,
+            product=product,
+            order_depth=order_depth,
+            fair_value=fair_value,
+            current_position=current_position,
+            remaining_buy=remaining_buy,
+            remaining_sell=remaining_sell,
+            config=config,
+            orders=orders,
         )
-
         return orders
 
-    def take_favorable_asks(self, product, order_depth, fair_value, edge, capacity, orders):
-        threshold = math.floor(fair_value - edge)
-
-        for price, volume in sorted(order_depth.sell_orders.items()):
-            size = -volume
-            if size <= 0 or price > threshold or capacity <= 0:
+    def take_favorable_asks(
+        self,
+        product: str,
+        order_depth: OrderDepth,
+        fair_value: float,
+        edge: float,
+        remaining_buy: int,
+        orders: List[Order],
+    ) -> int:
+        max_acceptable_ask = math.floor(fair_value - edge)
+        for ask_price, ask_volume in self.get_sell_levels(order_depth):
+            available_to_buy = max(0, -ask_volume)
+            if available_to_buy == 0 or ask_price > max_acceptable_ask or remaining_buy <= 0:
                 break
 
-            trade_size = min(capacity, size)
-            orders.append(Order(product, price, trade_size))
-            capacity -= trade_size
+            trade_size = min(remaining_buy, available_to_buy)
+            orders.append(Order(product, int(ask_price), int(trade_size)))
+            remaining_buy -= trade_size
+        return remaining_buy
 
-        return capacity
-
-    def take_favorable_bids(self, product, order_depth, fair_value, edge, capacity, orders):
-        threshold = math.ceil(fair_value + edge)
-
-        for price, volume in sorted(order_depth.buy_orders.items(), reverse=True):
-            size = volume
-            if size <= 0 or price < threshold or capacity <= 0:
+    def take_favorable_bids(
+        self,
+        product: str,
+        order_depth: OrderDepth,
+        fair_value: float,
+        edge: float,
+        remaining_sell: int,
+        orders: List[Order],
+    ) -> int:
+        min_acceptable_bid = math.ceil(fair_value + edge)
+        for bid_price, bid_volume in self.get_buy_levels(order_depth):
+            available_to_sell = max(0, bid_volume)
+            if available_to_sell == 0 or bid_price < min_acceptable_bid or remaining_sell <= 0:
                 break
 
-            trade_size = min(capacity, size)
-            orders.append(Order(product, price, -trade_size))
-            capacity -= trade_size
-
-        return capacity
+            trade_size = min(remaining_sell, available_to_sell)
+            orders.append(Order(product, int(bid_price), int(-trade_size)))
+            remaining_sell -= trade_size
+        return remaining_sell
 
     def place_passive_quotes(
         self,
-        product,
-        order_depth,
-        fair_value,
-        position,
-        buy_capacity,
-        sell_capacity,
-        config,
-        orders,
-    ):
-        reservation = fair_value - config.inventory_skew * (position - config.target_position)
+        product: str,
+        order_depth: OrderDepth,
+        fair_value: float,
+        current_position: int,
+        remaining_buy: int,
+        remaining_sell: int,
+        config: ProductConfig,
+        orders: List[Order],
+    ) -> None:
+        reservation_price = self.inventory_adjusted_reservation_price(
+            fair_value=fair_value,
+            current_position=current_position,
+            target_position=config.target_position,
+            inventory_skew=config.inventory_skew,
+        )
         best_bid, best_ask = self.get_best_bid_and_ask(order_depth)
 
-        bid = math.floor(reservation - config.passive_buy_edge)
-        ask = math.ceil(reservation + config.passive_sell_edge)
+        bid_quote = math.floor(reservation_price - config.passive_buy_edge)
+        ask_quote = math.ceil(reservation_price + config.passive_sell_edge)
+
+        if best_bid is not None:
+            bid_quote = min(bid_quote, best_bid + 1)
+        if best_ask is not None:
+            ask_quote = max(ask_quote, best_ask - 1)
 
         if best_ask is not None:
-            bid = min(bid, best_ask - 1)
+            bid_quote = min(bid_quote, best_ask - 1)
         if best_bid is not None:
-            ask = max(ask, best_bid + 1)
+            ask_quote = max(ask_quote, best_bid + 1)
 
-        if buy_capacity > 0:
-            orders.append(Order(product, bid, min(config.passive_size, buy_capacity)))
+        if bid_quote >= ask_quote:
+            midpoint = math.floor(reservation_price)
+            bid_quote = min(bid_quote, midpoint - 1)
+            ask_quote = max(ask_quote, midpoint + 1)
+            if bid_quote >= ask_quote:
+                bid_quote = ask_quote - 1
 
-        if sell_capacity > 0:
-            orders.append(Order(product, ask, -min(config.passive_size, sell_capacity)))
+        if remaining_buy > 0:
+            bid_size = min(config.passive_size, remaining_buy)
+            orders.append(Order(product, int(bid_quote), int(bid_size)))
 
-    # =======================
-    # HELPERS
-    # =======================
+        if remaining_sell > 0:
+            ask_size = min(config.passive_size, remaining_sell)
+            orders.append(Order(product, int(ask_quote), int(-ask_size)))
 
-    def estimate_pepper_trend(self, timestamp, model_state):
-        anchor = model_state[self.state_key(PEPPER, "anchor_price")]
-        anchor_time = model_state[self.state_key(PEPPER, "anchor_timestamp")]
-        return anchor + self.PEPPER_DRIFT_PER_TIMESTAMP * (timestamp - anchor_time)
+    def inventory_adjusted_reservation_price(
+        self,
+        fair_value: float,
+        current_position: int,
+        target_position: int,
+        inventory_skew: float,
+    ) -> float:
+        return fair_value - inventory_skew * (current_position - target_position)
 
-    def debounce_mid(self, mid, prev_mid, coef):
-        if prev_mid is None:
-            return mid
-        return mid - coef * (mid - prev_mid)
+    def estimate_pepper_trend(self, timestamp: int, model_state: Dict[str, float]) -> float:
+        anchor_price = float(model_state[self.state_key(PEPPER, "anchor_price")])
+        anchor_timestamp = int(model_state[self.state_key(PEPPER, "anchor_timestamp")])
+        elapsed_time = timestamp - anchor_timestamp
+        return anchor_price + self.PEPPER_DRIFT_PER_TIMESTAMP * elapsed_time
 
-    def get_previous_mid(self, product, state):
+    def debounce_mid(self, mid_price: float, previous_mid: Optional[float], reversion_coef: float) -> float:
+        if previous_mid is None:
+            return mid_price
+        return mid_price - reversion_coef * (mid_price - previous_mid)
+
+    def get_reversion_coef(self, product: str) -> float:
+        if product == ASH:
+            return self.ASH_REVERSION_COEF
+        if product == PEPPER:
+            return self.PEPPER_REVERSION_COEF
+        return 0.0
+
+    def get_previous_mid(self, product: str, model_state: Dict[str, float]) -> Optional[float]:
         key = self.state_key(product, "prev_mid")
-        return state.get(key)
+        if key not in model_state:
+            return None
+        return float(model_state[key])
 
-    def get_reversion_coef(self, product):
-        return self.ASH_REVERSION_COEF if product == ASH else self.PEPPER_REVERSION_COEF
-
-    def get_best_bid_and_ask(self, order_depth):
+    def get_best_bid_and_ask(self, order_depth: OrderDepth) -> Tuple[Optional[int], Optional[int]]:
         best_bid = max(order_depth.buy_orders) if order_depth.buy_orders else None
         best_ask = min(order_depth.sell_orders) if order_depth.sell_orders else None
         return best_bid, best_ask
 
-    def get_mid_price(self, order_depth):
-        bid, ask = self.get_best_bid_and_ask(order_depth)
-        if bid is not None and ask is not None:
-            return (bid + ask) / 2
-        return float(bid or ask) if (bid or ask) else None
+    def get_mid_price(self, order_depth: OrderDepth) -> Optional[float]:
+        best_bid, best_ask = self.get_best_bid_and_ask(order_depth)
+        if best_bid is not None and best_ask is not None:
+            return (best_bid + best_ask) / 2.0
+        if best_bid is not None:
+            return float(best_bid)
+        if best_ask is not None:
+            return float(best_ask)
+        return None
 
-    def load_model_state(self, trader_data):
+    def get_sell_levels(self, order_depth: OrderDepth) -> List[Tuple[int, int]]:
+        return sorted(order_depth.sell_orders.items())
+
+    def get_buy_levels(self, order_depth: OrderDepth) -> List[Tuple[int, int]]:
+        return sorted(order_depth.buy_orders.items(), reverse=True)
+
+    def load_model_state(self, trader_data: str) -> Dict[str, float]:
+        if not trader_data:
+            return {}
         try:
-            return json.loads(trader_data) if trader_data else {}
-        except:
+            decoded = json.loads(trader_data)
+            return decoded if isinstance(decoded, dict) else {}
+        except Exception:
             return {}
 
-    def state_key(self, product, field):
+    def state_key(self, product: str, field: str) -> str:
         return f"{product}|{field}"
